@@ -344,36 +344,49 @@ function migrateData(d) {
   return d;
 }
 
+// Server timestamp of the row version this browser last loaded or saved.
+// Used to refuse overwriting a newer version saved from another device/tab.
+let _lastSyncedAt = null;
+
+// Throws if the database can't be reached. The caller must NOT fall back to
+// sample data on a failed load, or the next save would overwrite the real row.
 async function loadData() {
-  try {
-    const { data, error } = await sb.from(SB_TABLE).select("payload").eq("id", SB_ROW_ID).single();
-    if (error && error.code !== "PGRST116") throw error; // PGRST116 = not found
-    if (data && data.payload) {
-      return migrateData(JSON.parse(data.payload));
-    }
-    // Fall back to localStorage for one-time migration
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const d = migrateData(JSON.parse(raw));
-      await saveData(d); // migrate to Supabase
-      return d;
-    }
-  } catch(e) { console.warn("Load error:", e); }
+  const { data, error } = await sb.from(SB_TABLE).select("payload,updated_at").eq("id", SB_ROW_ID).single();
+  if (error && error.code !== "PGRST116") throw error; // PGRST116 = row not found
+  if (data && data.payload) {
+    _lastSyncedAt = data.updated_at;
+    return migrateData(JSON.parse(data.payload));
+  }
+  // No row yet: one-time migration from localStorage, else sample data
+  const raw = localStorage.getItem(STORAGE_KEY);
+  if (raw) {
+    const d = migrateData(JSON.parse(raw));
+    await saveData(d);
+    return d;
+  }
   return JSON.parse(JSON.stringify(DEFAULT_DATA));
 }
 
 let _saveTimer = null;
+// Throws on any failure. err.conflict = true when a newer version exists on the server.
 async function saveData(d) {
-  try {
-    const payload = JSON.stringify(d);
-    const { error } = await sb.from(SB_TABLE).upsert({ id: SB_ROW_ID, payload, updated_at: new Date().toISOString() });
-    if (error) throw error;
-  } catch(e) { console.warn("Save error:", e); }
+  const { data: cur, error: e1 } = await sb.from(SB_TABLE).select("updated_at").eq("id", SB_ROW_ID).maybeSingle();
+  if (e1) throw e1;
+  if (cur && _lastSyncedAt && new Date(cur.updated_at).getTime() > new Date(_lastSyncedAt).getTime()) {
+    const err = new Error("A newer version was saved from another device or tab.");
+    err.conflict = true;
+    throw err;
+  }
+  const { data: row, error } = await sb.from(SB_TABLE)
+    .upsert({ id: SB_ROW_ID, payload: JSON.stringify(d), updated_at: new Date().toISOString() })
+    .select("updated_at").single();
+  if (error) throw error;
+  _lastSyncedAt = row.updated_at;
 }
 
-function debouncedSave(d) {
-  if (_saveTimer) clearTimeout(_saveTimer);
-  _saveTimer = setTimeout(() => saveData(d), 1200);
+// Cheap request that keeps the Supabase free-tier project counted as active.
+async function heartbeat() {
+  try { await sb.from(SB_TABLE).upsert({ id: "salesos_heartbeat", payload: String(Date.now()), updated_at: new Date().toISOString() }); } catch(e) {}
 }
 
 const uid       = () => Math.random().toString(36).slice(2,9);
@@ -1097,8 +1110,7 @@ function ContactImportModal({data, upd, closeModal}) {
   };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// OUTLOOK SYNC — paste this component block into index.html
-// Place it just before the CampaignForm function definition
+// OUTLOOK SYNC
 // ─────────────────────────────────────────────────────────────────────────────
 
 // ── AddToSalesOSForm: parse email signature with Claude, create contact ────────
@@ -1292,45 +1304,11 @@ function OutlookSyncModal({ data, upd, closeModal, demoMode }) {
   const [decisions,  setDecisions]  = React.useState({});     // id -> { action, contactId, accId, jobId, type }
   const [itemDates,   setItemDates]   = React.useState({});     // id -> custom date override
   const [processedIds, setProcessedIds] = React.useState(new Set()); // IDs already dealt with
-  const [openDropdown, setOpenDropdown] = React.useState(null);
   const [filteredOut, setFilteredOut] = React.useState([]); // Tier 4 - Claude filtered
   const [showFiltered, setShowFiltered] = React.useState(false);
   const [claudeFiltering, setClaudeFiltering] = React.useState(false); // tracks which dropdown is open
 
   // Custom dark dropdown component
-  const DarkSelect = function({value, onChange, options, placeholder, style}) {
-    const id = React.useRef(Math.random().toString(36).slice(2));
-    const isOpen = openDropdown === id.current;
-    const selectedLabel = options.find(function(o){return o.value===value;});
-    return (
-      <div style={{position:"relative", ...style}} onBlur={function(e){if(!e.currentTarget.contains(e.relatedTarget)) setOpenDropdown(null);}}>
-        <button
-          type="button"
-          onClick={function(e){e.stopPropagation(); setOpenDropdown(isOpen ? null : id.current);}}
-          style={{width:"100%",padding:"6px 10px",borderRadius:6,border:"1px solid #374151",background:"#1e2530",color:selectedLabel?"#f1f0f4":"#6b7280",fontSize:12,textAlign:"left",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",fontFamily:"inherit"}}
-        >
-          <span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",flex:1}}>{selectedLabel ? selectedLabel.label : (placeholder||"Select...")}</span>
-          <span style={{marginLeft:6,opacity:0.6,flexShrink:0}}>{isOpen?"▲":"▼"}</span>
-        </button>
-        {isOpen && (
-          <div style={{position:"absolute",top:"100%",left:0,right:0,zIndex:999,background:"#1e2530",border:"1px solid #374151",borderRadius:6,boxShadow:"0 4px 16px rgba(0,0,0,0.5)",maxHeight:200,overflowY:"auto",marginTop:2}}>
-            {placeholder && <div onClick={function(){onChange("");setOpenDropdown(null);}} style={{padding:"8px 12px",fontSize:12,color:"#6b7280",cursor:"pointer",borderBottom:"1px solid #2a2f35"}}>{placeholder}</div>}
-            {options.map(function(o){
-              return (
-                <div key={o.value} onClick={function(){onChange(o.value);setOpenDropdown(null);}}
-                  style={{padding:"8px 12px",fontSize:12,color:o.value===value?"#FEBC11":"#f1f0f4",background:o.value===value?"#FEBC1122":"transparent",cursor:"pointer",borderBottom:"1px solid #2a2f3530"}}
-                  onMouseEnter={function(e){e.currentTarget.style.background="#374151";}}
-                  onMouseLeave={function(e){e.currentTarget.style.background=o.value===value?"#FEBC1122":"transparent";}}
-                >
-                  {o.label}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    );
-  };
   const [saved,      setSaved]      = React.useState(false);
   const [tab,        setTab]        = React.useState("all");   // all | email_sent | email_received | calendar | skipped
   const [skippedItems, setSkippedItems] = React.useState([]); // previously skipped items loaded from Supabase
@@ -2350,7 +2328,7 @@ Best regards, West`
 };
 
 const DraftMessageModal = ({item, data, upd, onClose, demoMode}) => {
-  const {con, acc, camp, touch, diff} = item;
+  const {con, acc, touch, diff} = item;
   const [templateKey, setTemplateKey] = React.useState(Object.keys(CAMPAIGN_TEMPLATES)[0]);
   const [draft, setDraft] = React.useState("");
   const [loading, setLoading] = React.useState(false);
@@ -2904,10 +2882,8 @@ function App({demoMode, onSignOut}) {
   const [dupDecs, setDupDecs] = useState({});
   const [hRow,    setHRow]    = useState(6);
   const [pendingFile,setPF]   = useState(null);
-  const [exportFlash,setExFlash] = useState(false);
   const [mergeConPairs,setMergeConPairs] = useState([]);
   const [mergeConDecs, setMergeConDecs]  = useState({});
-  const [searchQ,     setSearchQ]        = useState("");
   const [listSort,    setListSort]       = useState("tier");
   const [jobSort,     setJobSort]         = useState("due");
   const [feedFilter,  setFeedFilter]      = useState("all");
@@ -2917,35 +2893,112 @@ function App({demoMode, onSignOut}) {
   const [reportWeekOffset, setReportWeekOffset] = useState(0);
   const [reportCopied,  setReportCopied]  = useState(false);
   const [showGenLog,    setShowGenLog]    = useState(false);
-  const [genLogForm,    setGenLogForm]    = useState({type:"LinkedIn",otherType:"",notes:"",date:new Date().toISOString().slice(0,10),count:1,contactId:null,countAsCampaign:false});
   const [showCampaignForm, setShowCampaignForm] = useState(null); // contactId or null
-  const [syncStatus, setSyncStatus] = useState("idle"); // idle | saving | saved | error
+  const [syncStatus, setSyncStatus] = useState("idle"); // idle | saving | saved | error | conflict
   const [showCsvExport, setShowCsvExport] = useState(false);
+  const [loadError, setLoadError] = useState(null);
   const fileRef = useRef();
+  const latestRef = useRef(null);    // newest data, so a save can run when the tab is hidden
+  const dirtyRef = useRef(false);    // true while edits exist that the server hasn't confirmed
+  const savingRef = useRef(false);   // a save request is in flight
+  const lastCheckRef = useRef(0);    // last time we looked for newer data from another device
+
+  const doLoad = () => {
+    setLoadError(null);
+    loadData()
+      .then(d=>{ dirtyRef.current=false; setData(d); heartbeat(); })
+      .catch(e=>setLoadError((e&&e.message)||"Could not reach the database"));
+  };
+
+  // Save the newest data now. Failures keep the edits marked unsaved and retry every 15s.
+  const flushSave = async () => {
+    if(demoMode || savingRef.current || !dirtyRef.current || !latestRef.current) return;
+    if(_saveTimer){ clearTimeout(_saveTimer); _saveTimer=null; }
+    const snap = latestRef.current;
+    dirtyRef.current = false;
+    savingRef.current = true;
+    setSyncStatus("saving");
+    let ok = false;
+    try {
+      await saveData(snap);
+      ok = true;
+    } catch(e) {
+      console.warn("Save failed:", e);
+      dirtyRef.current = true;
+      if(e && e.conflict) setSyncStatus("conflict");
+      else { setSyncStatus("error"); _saveTimer = setTimeout(flushSave, 15000); }
+    }
+    savingRef.current = false;
+    if(ok){
+      if(dirtyRef.current){ _saveTimer = setTimeout(flushSave, 300); } // edited while saving
+      else { setSyncStatus("saved"); setTimeout(()=>setSyncStatus(s=>s==="saved"?"idle":s),2000); }
+    }
+  };
 
   useEffect(()=>{
     if(demoMode) {
       setData(JSON.parse(JSON.stringify(DEFAULT_DATA)));
     } else {
-      loadData().then(setData);
+      doLoad();
     }
   },[]);
+
+  // Edits are saved 1.2s after the last change (only when there is an unsaved edit).
   useEffect(()=>{
-    if(!data || demoMode) return;
-    setSyncStatus("saving");
+    latestRef.current = data;
+    if(!data || demoMode || !dirtyRef.current) return;
     if(_saveTimer) clearTimeout(_saveTimer);
-    _saveTimer = setTimeout(async()=>{
-      try {
-        await saveData(data);
-        setSyncStatus("saved");
-        setTimeout(()=>setSyncStatus("idle"),2000);
-      } catch(e) {
-        setSyncStatus("error");
-      }
-    },1200);
+    _saveTimer = setTimeout(flushSave, 1200);
   },[data]);
 
-  if(!data) return <div style={{background:C.bg,minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",color:C.textLo,fontFamily:C.sans,fontSize:18}}>Loading SalesOS...</div>;
+  // Save immediately when the tab is hidden or closed; pick up newer data when the tab comes back.
+  useEffect(()=>{
+    if(demoMode) return;
+    const checkRemote = async () => {
+      if(dirtyRef.current || savingRef.current || !_lastSyncedAt) return;
+      if(Date.now()-lastCheckRef.current < 30000) return;
+      lastCheckRef.current = Date.now();
+      try {
+        const { data: cur } = await sb.from(SB_TABLE).select("updated_at").eq("id", SB_ROW_ID).maybeSingle();
+        if(cur && new Date(cur.updated_at).getTime() > new Date(_lastSyncedAt).getTime() && !dirtyRef.current){
+          const d = await loadData();
+          if(!dirtyRef.current) setData(d);
+        }
+      } catch(e) {}
+    };
+    const onVis = () => { if(document.visibilityState==="hidden") flushSave(); else checkRemote(); };
+    const onHide = () => { flushSave(); };
+    const onBeforeUnload = e => { if(dirtyRef.current){ e.preventDefault(); e.returnValue=""; } };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("focus", checkRemote);
+    return ()=>{
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("focus", checkRemote);
+    };
+  },[]);
+
+  const reloadLatest = () => {
+    loadData()
+      .then(d=>{ dirtyRef.current=false; setSyncStatus("idle"); setData(d); })
+      .catch(()=>setSyncStatus("error"));
+  };
+  const keepMine = () => { _lastSyncedAt = null; dirtyRef.current = true; flushSave(); };
+  const retrySave = () => { dirtyRef.current = true; flushSave(); };
+
+  if(!data) return loadError ? (
+    <div style={{background:C.bg,minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",padding:24,fontFamily:C.sans}}>
+      <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:12,padding:32,maxWidth:440,textAlign:"center"}}>
+        <div style={{fontSize:18,fontWeight:700,color:C.textHi,marginBottom:8}}>Can't reach the database</div>
+        <div style={{fontSize:13,color:C.textLo,lineHeight:1.6,marginBottom:16}}>Nothing was changed or overwritten. If this keeps happening, the Supabase project is probably paused. Restore it in the Supabase dashboard, then retry.</div>
+        <div style={{fontSize:11,color:C.textDim,marginBottom:20,wordBreak:"break-word"}}>{loadError}</div>
+        <button onClick={doLoad} style={btn(C.gold,C.textHi,C.gold)}>Retry</button>
+      </div>
+    </div>
+  ) : <div style={{background:C.bg,minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",color:C.textLo,fontFamily:C.sans,fontSize:18}}>Loading SalesOS...</div>;
 
   const navTo = (newView, opts={}) => {
     setBackStack(s => [...s, {view, selAcc, selCon, selJob, accTab}]);
@@ -2966,9 +3019,8 @@ function App({demoMode, onSignOut}) {
     });
   };
 
-  const upd = fn => setData(prev => fn(cloneData(prev)));
+  const upd = fn => { dirtyRef.current = true; setData(prev => fn(cloneData(prev))); };
   const ff  = k  => e => setForm(f=>({...f,[k]:e.target.value}));
-  const fv  = (k,v) => setForm(f=>({...f,[k]:v}));
 
   const gAcc = (id) => { if(id===undefined)id=selAcc; return data.accounts.find(a=>a.id===id); };
   const gCon = (id) => { if(id===undefined)id=selCon; return gAcc()&&gAcc().contacts.find(c=>c.id===id); };
@@ -3021,32 +3073,6 @@ function App({demoMode, onSignOut}) {
   const pendingBidVal = windowJobs.filter(j=>j.status==="Proposal Pending").reduce((s,j)=>s+jVal(j),0);
   const budgetBidVal  = windowJobs.filter(j=>j.status==="Budget / Budgetary Only").reduce((s,j)=>s+jVal(j),0);
   const totalBidVal   = windowJobs.reduce((s,j)=>s+jVal(j),0);
-  const pipeSegs = [
-    {key:"Won",                    val:wonBidVal,     color:C.green},
-    {key:"Active Pursuit",         val:activeBidVal,  color:C.blue},
-    {key:"Proposal Pending",       val:pendingBidVal, color:"#FEBC11"},
-    {key:"Budget / Budgetary Only",val:budgetBidVal,  color:C.textLo},
-    {key:"Lost",                   val:lostBidVal,    color:C.red},
-  ].filter(s=>s.val>0);
-
-  // -- activity KPIs ----------------------------------------------
-  const allActs = data.accounts.flatMap(a=>a.contacts.flatMap(c=>c.activities));
-  const now30   = new Date(); now30.setDate(now30.getDate()-30);
-  const touchThisMonth = allActs.filter(a=>new Date(a.date)>=now30).length;
-
-  // activity type counts (top 6)
-  const actTypeCounts = {};
-  allActs.forEach(a=>{ actTypeCounts[a.type]=(actTypeCounts[a.type]||0)+1; });
-  const actTypeTop = Object.entries(actTypeCounts).sort((a,b)=>b[1]-a[1]).slice(0,6);
-  const actTypeTotal = actTypeTop.reduce((s,[,n])=>s+n,0);
-
-  // avg days between contacts per account (accounts that have 2+ activities)
-  const avgGaps = [];
-  data.accounts.forEach(acc=>{
-    const acts = acc.contacts.flatMap(c=>c.activities).map(a=>new Date(a.date)).sort((a,b)=>a-b);
-    for(let i=1;i<acts.length;i++) avgGaps.push((acts[i]-acts[i-1])/86400000);
-  });
-  const avgDaysBetween = avgGaps.length ? Math.round(avgGaps.reduce((s,g)=>s+g,0)/avgGaps.length) : null;
 
   const searchResults = (q) => {
     if(!q||q.length<2) return [];
@@ -3078,7 +3104,6 @@ function App({demoMode, onSignOut}) {
       a.href=url; a.download="salesos-"+new Date().toISOString().slice(0,10)+".json";
       document.body.appendChild(a); a.click(); document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      setExFlash(true); setTimeout(()=>setExFlash(false),2000);
     } catch(e){alert("Export failed: "+e.message);}
   };
 
@@ -3101,36 +3126,6 @@ function App({demoMode, onSignOut}) {
     downloadCSV(rows,"fairco-jobs-"+new Date().toISOString().slice(0,10)+".csv");
   };
 
-  const saveAcc = isNew => {
-    const b={name:form.name||"New Account",industry:form.industry||"",markets:form.markets||[],tier:parseInt(form.tier)||2,dealSize:form.dealSize||"",notes:form.notes||"",pros:(form.pros||"").split("\n").filter(Boolean),cons:(form.cons||"").split("\n").filter(Boolean)};
-    if(isNew) upd(d=>{d.accounts.push({id:uid(),...b,jobs:[],contacts:[]});return d;});
-    else upd(d=>{Object.assign(d.accounts.find(a=>a.id===form.id),b);return d;});
-    closeModal();
-  };
-  const saveCon = isNew => {
-    const b={name:form.name||"New Contact",title:form.title||"",email:form.email||"",phone:form.phone||"",notes:form.notes||""};
-    if(isNew) upd(d=>{d.accounts.find(a=>a.id===selAcc).contacts.push({id:uid(),...b,activities:[],createdAt:new Date().toISOString()});return d;});
-    else upd(d=>{Object.assign(d.accounts.find(a=>a.id===selAcc).contacts.find(c=>c.id===form.id),b);return d;});
-    closeModal();
-  };
-  const saveJob = isNew => {
-    const b={name:form.name||"New Job",status:form.status||"Active Pursuit",estimatedValue:form.estimatedValue||"",location:form.location||"",dueDate:form.dueDate||"",notes:form.notes||""};
-    if(isNew) upd(d=>{d.accounts.find(a=>a.id===selAcc).jobs.push({id:uid(),...b,proposals:[]});return d;});
-    else upd(d=>{Object.assign(d.accounts.find(a=>a.id===selAcc).jobs.find(j=>j.id===form.id),b);return d;});
-    closeModal();
-  };
-  const saveAct = isNew => {
-    const b={type:form.type||"Email",date:form.date||new Date().toISOString().slice(0,10),notes:form.notes||"",followUp:form.followUp||null,jobId:form.jobId||null};
-    if(isNew) upd(d=>{d.accounts.find(a=>a.id===selAcc).contacts.find(c=>c.id===selCon).activities.unshift({id:uid(),...b});return d;});
-    else upd(d=>{const acts=d.accounts.find(a=>a.id===selAcc).contacts.find(c=>c.id===selCon).activities;Object.assign(acts.find(x=>x.id===form.id),b);acts.sort((a,b)=>new Date(b.date)-new Date(a.date));return d;});
-    closeModal();
-  };
-  const saveProp = isNew => {
-    const b={amount:form.amount||"",submittedDate:form.submittedDate||new Date().toISOString().slice(0,10),notes:form.notes||"",outcome:form.outcome||"Pending"};
-    if(isNew) upd(d=>{d.accounts.find(a=>a.id===selAcc).jobs.find(j=>j.id===selJob).proposals.push({id:uid(),...b});return d;});
-    else upd(d=>{const j=d.accounts.find(a=>a.id===selAcc).jobs.find(j=>j.id===form.jobId);Object.assign(j.proposals.find(p=>p.id===form.id),b);return d;});
-    closeModal();
-  };
   const saveSettings = () => {
     if(form.apiKey!==undefined) localStorage.setItem('fairco_api_key', form.apiKey.trim());
     upd(d=>{d.settings={...d.settings,userName:form.userName||"Me",yellowThreshold:parseInt(form.yellowThreshold)||14,redThreshold:parseInt(form.redThreshold)||30};return d;});
@@ -3163,50 +3158,6 @@ function App({demoMode, onSignOut}) {
     const sun=new Date(mon); sun.setDate(mon.getDate()+6); sun.setHours(23,59,59,999);
     return {mon,sun};
   };
-  const saveGeneralActivity = () => {
-    const actType = genLogForm.type==="Other" ? (genLogForm.otherType||"Other") : genLogForm.type;
-    upd(d=>{
-      if(!d.generalActivities) d.generalActivities=[];
-      d.generalActivities.unshift({id:uid(),type:actType,notes:genLogForm.notes,
-        date:genLogForm.date,count:parseInt(genLogForm.count)||1,
-        contactId:genLogForm.contactId||null,createdAt:new Date().toISOString()});
-      // If linked to a contact, also add to their activity log
-      if(genLogForm.contactId) {
-        d.accounts.forEach(acc=>{
-          const con = acc.contacts.find(c=>c.id===genLogForm.contactId);
-          if(con){
-            con.activities.unshift({id:uid(),type:actType,date:genLogForm.date,
-              notes:genLogForm.notes,followUp:null,jobId:null,fromOutreachLog:true});
-            // Advance campaign if opted in
-            if(genLogForm.countAsCampaign && con.campaign && con.campaign.status==="active"){
-              const camp = con.campaign;
-              const nextTouch = camp.touches.find(t=>!t.completedAt);
-              if(nextTouch){
-                nextTouch.completedAt = genLogForm.date;
-                nextTouch.activityType = actType;
-                // Set due date for next touch
-                const nextIdx = camp.touches.indexOf(nextTouch)+1;
-                if(nextIdx < camp.touches.length){
-                  const base = new Date(genLogForm.date);
-                  base.setDate(base.getDate()+camp.touches[nextIdx].daysAfterPrev);
-                  camp.touches[nextIdx].dueDate = base.toISOString().slice(0,10);
-                }
-                // Check if campaign complete
-                if(camp.touches.every(t=>t.completedAt)) camp.status="complete";
-              }
-            }
-          }
-        });
-      }
-      return d;
-    });
-    setGenLogForm({type:"LinkedIn",otherType:"",notes:"",date:new Date().toISOString().slice(0,10),count:1,contactId:null,countAsCampaign:false});
-    setShowGenLog(false);
-  };
-  const delGeneralActivity = id => upd(d=>{
-    d.generalActivities=(d.generalActivities||[]).filter(a=>a.id!==id);
-    return d;
-  });
   const generateWeeklyReport = async () => {
     setReportLoading(true); setWeeklyReport(null);
     try {
@@ -4423,7 +4374,6 @@ function App({demoMode, onSignOut}) {
                 var dayEvents = eventsByDay[d]||[];
                 var filtered = calFilter==="all" ? dayEvents : dayEvents.filter(function(e){return e.type===calFilter;});
                 var isToday = today.getFullYear()===year && today.getMonth()===month && today.getDate()===d;
-                var isPast = new Date(year,month,d) < new Date(today.getFullYear(),today.getMonth(),today.getDate());
                 // Only show days with events, or today, or future days with anything upcoming
                 if(filtered.length===0 && !isToday) return null;
                 var dateLabel = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][new Date(year,month,d).getDay()]+" "+monthNames[month]+" "+d;
@@ -5034,7 +4984,6 @@ function App({demoMode, onSignOut}) {
           <div style={{display:"flex",gap:0,flexWrap:"wrap"}}>{(()=>{
             const now = new Date();
             const weekStart = new Date(now); weekStart.setDate(now.getDate()-(now.getDay()===0?6:now.getDay()-1)); weekStart.setHours(0,0,0,0);
-            const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
             // 1. Unique contacts touched this week
             // Parse YYYY-MM-DD without timezone shift
@@ -5634,6 +5583,19 @@ function App({demoMode, onSignOut}) {
           <button style={{...btn(null,C.textLo,C.border2),justifyContent:"center"}} onClick={()=>{setForm({});setModal("settings");setMobileMenuOpen(false);}}>⚙ Settings</button>
           <button style={{...btn(null,C.red,"#3d1e1e"),justifyContent:"center"}} onClick={onSignOut}>Sign Out</button>
           <div style={{fontSize:11,color:C.textDim,textAlign:"center",paddingTop:4}}>{userName}{winRate!==null?` · ${winRate}% win rate`:""}</div>
+        </div>
+      )}
+      {syncStatus==="error" && (
+        <div style={{background:"#FEF2F2",borderBottom:"1px solid #FCA5A5",padding:"10px 24px",display:"flex",gap:12,alignItems:"center",justifyContent:"center",flexWrap:"wrap",fontSize:13,color:C.textHi}}>
+          <span><strong>Changes are not saved yet.</strong> Can't reach the database. Retrying every 15 seconds. Keep this tab open.</span>
+          <button onClick={retrySave} style={btn(null,C.red,"#FCA5A5")}>Retry now</button>
+        </div>
+      )}
+      {syncStatus==="conflict" && (
+        <div style={{background:"#FFF6DD",borderBottom:`1px solid ${C.gold}`,padding:"10px 24px",display:"flex",gap:12,alignItems:"center",justifyContent:"center",flexWrap:"wrap",fontSize:13,color:C.textHi}}>
+          <span><strong>Newer data was saved from another device or tab.</strong> Saving here would overwrite it.</span>
+          <button onClick={reloadLatest} style={btn(C.gold,C.textHi,C.gold)}>Load latest (drops edits made here)</button>
+          <button onClick={keepMine} style={btn(null,C.textHi,C.border2)}>Keep my version</button>
         </div>
       )}
       {showCsvExport && (
