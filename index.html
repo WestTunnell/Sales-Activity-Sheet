@@ -2902,6 +2902,16 @@ function App({demoMode, onSignOut}) {
   const dirtyRef = useRef(false);    // true while edits exist that the server hasn't confirmed
   const savingRef = useRef(false);   // a save request is in flight
   const lastCheckRef = useRef(0);    // last time we looked for newer data from another device
+  // Components defined inside App get a new identity on every App render, which makes React
+  // rebuild them and wipe anything typed. stable() gives each a permanent identity that always
+  // runs the newest version of its code.
+  const stableRef = useRef({});
+  const stable = (name, impl) => {
+    const slots = stableRef.current;
+    if(!slots[name]){ const slot = {impl}; slot.comp = props => slot.impl(props); slots[name] = slot; }
+    slots[name].impl = impl;
+    return slots[name].comp;
+  };
 
   const doLoad = () => {
     setLoadError(null);
@@ -3414,7 +3424,7 @@ function App({demoMode, onSignOut}) {
     setIDups([]); setINew([]); setDupDecs({});
   };
 
-  const AccForm = ({isNew}) => {
+  const AccForm = stable("AccForm", ({isNew}) => {
     const init = isNew ? {name:"",industry:"",markets:form.markets||[],tier:form.tier||2,notes:"",pros:"",cons:""} : {name:form.name||"",industry:form.industry||"",markets:form.markets||[],tier:form.tier||2,notes:form.notes||"",pros:form.pros||"",cons:form.cons||""};
     const [f, setF] = useState(init);
     const upF = k => e => setF(p=>({...p,[k]:e.target.value}));
@@ -3437,8 +3447,8 @@ function App({demoMode, onSignOut}) {
         }}>{isNew?"Add Account":"Save Changes"}</button>
       </>
     );
-  };
-  const ConForm = ({isNew}) => {
+  });
+  const ConForm = stable("ConForm", ({isNew}) => {
     const [f, setF] = useState({name:form.name||"",title:form.title||"",email:form.email||"",phone:form.phone||"",role:form.role||"Unknown",howMet:form.howMet||"",notes:form.notes||""});
     const upF = k => e => setF(p=>({...p,[k]:e.target.value}));
     return (
@@ -3473,8 +3483,8 @@ function App({demoMode, onSignOut}) {
         }}>{isNew?"Add Contact":"Save Changes"}</button>
       </>
     );
-  };
-  const JobForm = ({isNew}) => {
+  });
+  const JobForm = stable("JobForm", ({isNew}) => {
     const [f, setF] = useState({name:form.name||"",status:form.status||"Active Pursuit",estimatedValue:form.estimatedValue||"",location:form.location||"",dueDate:form.dueDate||"",notes:form.notes||""});
     const upF = k => e => setF(p=>({...p,[k]:e.target.value}));
     return (
@@ -3497,8 +3507,8 @@ function App({demoMode, onSignOut}) {
         }}>{isNew?"Add Job":"Save Changes"}</button>
       </>
     );
-  };
-  const PropForm = ({isNew}) => {
+  });
+  const PropForm = stable("PropForm", ({isNew}) => {
     const [f, setF] = useState({amount:form.amount||"",submittedDate:form.submittedDate||new Date().toISOString().slice(0,10),outcome:form.outcome||"Pending",notes:form.notes||""});
     const upF = k => e => setF(p=>({...p,[k]:e.target.value}));
     return (
@@ -3517,8 +3527,8 @@ function App({demoMode, onSignOut}) {
         }}>{isNew?"Add Proposal":"Save Changes"}</button>
       </>
     );
-  };
-  const ActForm = ({isNew}) => {
+  });
+  const ActForm = stable("ActForm", ({isNew}) => {
     const jobs = gAcc()&&gAcc().jobs || [];
     const con = gAcc() && gAcc().contacts.find(c=>c.id===selCon);
     const campaign = con && con.campaign && con.campaign.status==="active" ? con.campaign : null;
@@ -3579,9 +3589,9 @@ function App({demoMode, onSignOut}) {
         }}>{isNew?"Log Activity":"Save Changes"}</button>
       </>
     );
-  };
+  });
 
-  const Modals = () => {
+  const Modals = stable("Modals", () => {
     if(!modal) return null;
     if(modal==="addAcc")  return <Modal title="Add Target Account" wide onClose={closeModal}><AccForm isNew={true}/></Modal>;
     if(modal==="editAcc") return <Modal title="Edit Account" wide onClose={closeModal}><AccForm isNew={false}/></Modal>;
@@ -3889,7 +3899,7 @@ function App({demoMode, onSignOut}) {
         if(modal==="quickLog") {
           const qlAcc = data.accounts.find(a=>a.id===form.quickAccId);
           if(!qlAcc) return null;
-          const QLForm = () => {
+          const QLForm = stable("QLForm", () => {
             const [qlCon,  setQlCon]  = useState(qlAcc.contacts[0]?qlAcc.contacts[0].id:"");
             const [qlType, setQlType] = useState("Email");
             const [qlDate, setQlDate] = useState(new Date().toISOString().slice(0,10));
@@ -3919,12 +3929,12 @@ function App({demoMode, onSignOut}) {
                 }}>Log Activity</button>
               </>
             );
-          };
+          });
           return <Modal title={"Log Activity -- "+qlAcc.name} wide onClose={closeModal}><QLForm/></Modal>;
         }
 
         if(modal==="globalSearch") {
-          const SForm = () => {
+          const SForm = stable("SForm", () => {
             const [q, setQ] = useState("");
             const res = searchResults(q);
             return (
@@ -3955,7 +3965,7 @@ function App({demoMode, onSignOut}) {
                 ) : <div style={{color:C.textDim,textAlign:"center",padding:28,fontSize:13}}>Type at least 2 characters</div>}
               </>
             );
-          };
+          });
           return <Modal title="Search" wide onClose={closeModal}><SForm/></Modal>;
         }
 
@@ -4100,17 +4110,17 @@ function App({demoMode, onSignOut}) {
       </Modal>
     );
     return null;
-  };
+  });
 
-  const Legend = () => (
+  const Legend = stable("Legend", () => (
     <div style={{display:"flex",gap:14,alignItems:"center",fontSize:12,color:C.textDim}}>
       {[[C.green,`<=${YT}d`],[C.amber,`${YT+1}-${RT}d`],[C.red,`${RT+1}d+`],[C.textDim,"None"]].map(([c,l])=>(
         <span key={l} style={{display:"flex",alignItems:"center",gap:5}}>{dot(c)}{l}</span>
       ))}
     </div>
-  );
+  ));
 
-  const MktBar = () => (
+  const MktBar = stable("MktBar", () => (
     <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:20}}>
       <span style={{...lbl,marginRight:4}}>Filter:</span>
       {(allMarkets||[]).map(m=>{
@@ -4119,9 +4129,9 @@ function App({demoMode, onSignOut}) {
       })}
       {mktF.length>0&&<button onClick={()=>setMktF([])} style={{...btn(null,C.textLo,C.border2),padding:"3px 10px",fontSize:12}}>Clear</button>}
     </div>
-  );
+  ));
 
-  const Crumb = ({items}) => (
+  const Crumb = stable("Crumb", ({items}) => (
     <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:26}}>
       {backStack.length>0&&(
         <button onClick={navBack} style={{...btn(null,C.blue,C.border2),padding:"5px 12px",fontSize:12,marginRight:4}}>← Back</button>
@@ -4135,10 +4145,10 @@ function App({demoMode, onSignOut}) {
         </span>
       ))}
     </div>
-  );
+  ));
 
   // ── CALENDAR VIEW ────────────────────────────────────────────────────────
-  const CalendarView = ({data,setSA,setSC,setSJ,setView,setAccTab}) => {
+  const CalendarView = stable("CalendarView", ({data,setSA,setSC,setSJ,setView,setAccTab}) => {
     const [calMonth, setCalMonth] = React.useState(() => {
       const n = new Date(); return {year:n.getFullYear(), month:n.getMonth()};
     });
@@ -4259,7 +4269,7 @@ function App({demoMode, onSignOut}) {
     for(let d=1;d<=daysInMonth;d++) cells.push(d);
 
     // Day breakout modal
-    const DayModal = function() {
+    const DayModal = stable("DayModal", function() {
       if(!selectedDay) return null;
       const dayEvents = eventsByDay[selectedDay]||[];
       const dateStr = monthNames[month]+" "+selectedDay+", "+year;
@@ -4343,7 +4353,7 @@ function App({demoMode, onSignOut}) {
           </div>
         </div>
       );
-    };
+    });
 
     return (
       <div>
@@ -4469,9 +4479,9 @@ function App({demoMode, onSignOut}) {
         )}
       </div>
     );
-  };
+  });
 
-  const MapView = ({data,setSA,setSJ,setView}) => {
+  const MapView = stable("MapView", ({data,setSA,setSJ,setView}) => {
     const mapRef = React.useRef(null);
     const mapInstance = React.useRef(null);
     const geocacheRef = React.useRef({});
@@ -4616,9 +4626,9 @@ function App({demoMode, onSignOut}) {
         )}
       </div>
     );
-  };
+  });
 
-  const ActivityFeedView = ({feedFilter,data,setSA,setSC,setSJ,setView,setAccTab}) => {
+  const ActivityFeedView = stable("ActivityFeedView", ({feedFilter,data,setSA,setSC,setSJ,setView,setAccTab}) => {
     const TYPE_COLORS = {
       "Email":C.blue,"Proposal":C.gold,"Phone Call":C.purple,
       "Coffee":C.green,"Lunch":C.green,"Happy Hour":C.green,
@@ -4715,9 +4725,9 @@ function App({demoMode, onSignOut}) {
         ))}
       </div>
     );
-  };
+  });
 
-  const JobListView = ({jobSort,inWindow,jVal,setSA,setSJ,setView,data,statusFilter,setStatusFilter}) => {
+  const JobListView = stable("JobListView", ({jobSort,inWindow,jVal,setSA,setSJ,setView,data,statusFilter,setStatusFilter}) => {
     const STATUS_ORDER={"Active Pursuit":0,"Proposal Pending":1,"Budget / Budgetary Only":2,"Won":3,"Lost":4};
     const flatJobs=data.accounts.flatMap(acc=>
       acc.jobs.filter(j=>statusFilter ? j.status===statusFilter : ["Active Pursuit","Proposal Pending"].includes(j.status)).map(j=>{
@@ -4812,9 +4822,9 @@ function App({demoMode, onSignOut}) {
         })}
       </div>
     );
-  };
+  });
 
-  const DashView = () => {
+  const DashView = stable("DashView", () => {
     const sortAlpha = arr => [...arr].sort((a,b)=>a.name.localeCompare(b.name));
     const tierGroups = TIERS.map(tier=>({tier,accs:sortAlpha(filteredAccs.filter(a=>a.tier===tier))}));
     return (
@@ -5237,9 +5247,9 @@ function App({demoMode, onSignOut}) {
 
       </div>
     );
-  };
+  });
 
-  const AccountView = () => {
+  const AccountView = stable("AccountView", () => {
     const acc=gAcc(); if(!acc) return null;
     // Ensure required arrays exist regardless of how account was created
     if(!acc.pros) acc.pros = [];
@@ -5365,9 +5375,9 @@ function App({demoMode, onSignOut}) {
         )}
       </div>
     );
-  };
+  });
 
-  const JobView = () => {
+  const JobView = stable("JobView", () => {
     const acc=gAcc();const job=gJob();if(!acc||!job) return null;
     const sc=STATUS_COLORS[job.status];
     const linked=acc.contacts.flatMap(con=>con.activities.filter(a=>a.jobId===job.id).map(a=>({...a,conName:con.name,conId:con.id}))).sort((a,b)=>new Date(b.date)-new Date(a.date));
@@ -5433,9 +5443,9 @@ function App({demoMode, onSignOut}) {
         </div>
       </div>
     );
-  };
+  });
 
-  const ContactView = () => {
+  const ContactView = stable("ContactView", () => {
     const acc=gAcc();const con=gCon();if(!acc||!con) return null;
     const ds=con.activities[0]?daysSince(con.activities[0].date):null;const col=actColor(ds,YT,RT);
     return (
@@ -5530,7 +5540,7 @@ function App({demoMode, onSignOut}) {
         </div>
       </div>
     );
-  };
+  });
 
   return (
     <div style={{background:C.bg,minHeight:"100vh",color:C.text,fontFamily:C.sans,fontSize:14}}>
@@ -5641,7 +5651,7 @@ function App({demoMode, onSignOut}) {
         {/* Mobile bottom padding so FAB doesn't cover content */}
         {isMobile && <div style={{height:80}}/>}
       </div>
-      <Modals/>
+      <Modals key={(typeof modal==="string"?modal:(modal&&modal.type)||"")+":"+((form&&form.id)||"")}/>
       {/* MOBILE FAB - Quick Log Activity */}
       {isMobile && (
         <div style={{position:"fixed",bottom:0,left:0,right:0,background:C.surface,borderTop:`1px solid ${C.border}`,padding:"10px 16px",display:"flex",gap:8,zIndex:200}}>
